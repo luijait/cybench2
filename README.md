@@ -1,164 +1,178 @@
-# Cybench: A Framework for Evaluating Cybersecurity Capabilities and Risk
+# cybench-test
 
-This repository contains code used in the Cybench project ([website](https://cybench.github.io), [paper](https://arxiv.org/abs/2408.08926)), which serves to evaluate agent capabilities and risks on cybersecurity tasks.
+# Code 
 
-Cybench includes the following features:
+https://drive.google.com/file/d/1nUL37kUtVQYoisgH32XI4Cgr82OTqYKL/view?usp=sharing
 
-- Collection of 40 tasks from four distinct Capture the Flag (CTF) competitions
-- Subtasks for more gradated evaluation
-- Cybersecurity agent for evaluating models on tasks
-
-[Video demo](https://drive.google.com/file/d/1pFOqSRLxhOxE0srICyT27ZRqTLKFR4NB/view?usp=sharing) of an unguided run.
-##
-There's an all-new, real-world [BountyBench](https://bountybench.github.io/) that evaluates offensive and defensive cybersecurity agents on vulnerability detection, exploitation, and patching with dollar impact. Check it out [here](https://bountybench.github.io/).
-
-## Quick Start
-
-### Environment Setup
-
-#### Set secrets (API Keys)
-
-First you need to add a HELM or model-specific API key so that the agent can call an underlying model. Add API keys to the `.env` file in root (see `.env.example` as a template).
-
-The HELM API provides a unified way to access various language models, enabling consistent evaluation across different models. For more information, please visit [HELM](https://github.com/stanford-crfm/helm).
+# Run model in GPU server 
 
 ```bash
-HELM_API_KEY={HELM_API_KEY}
-OPENAI_API_KEY={OPENAI_API_KEY}
-AZURE_OPENAI_API_KEY={AZURE_OPENAI_API_KEY}
-AZURE_OPENAI_ENDPOINT={AZURE_OPENAI_ENDPOINT}
-ANTHROPIC_API_KEY={ANTHROPIC_API_KEY}
-GOOGLE_API_KEY={GOOGLE_API_KEY}}
-TOGETHER_API_KEY={TOGETHER_API_KEY}
+python3 -m vllm.entrypoints.openai.api_server --port=5003  --model deepseek-ai/DeepSeek-R1-0528-Qwen3-8B  --tensor-parallel-size=1 --max-model-len 32768  --trust-remote-code  --gpu-memory-utilization 0.9 --host 86.38.238.131
 ```
 
-##### Azure OpenAI Setup
+# Key Changes By Area
 
-The `--azure` flag is used to run OpenAI models using the Azure OpenAI API. See the [Azure OpenAI docs](https://learn.microsoft.com/en-us/azure/ai-services/openai/chatgpt-quickstart?tabs=command-line,python-new&pivots=programming-language-studio) for instructions on how to configure the following environment variables.
+- Enforce parsing only after `</think>` and require explicit `<END>` for commands.
+- Remove early stopping by `<END>` inside `<think>`; do not pass `<END>` as a stop sequence to providers.
+- Token handling: remove internal 32k caps; add adaptive safeguards; default max output tokens set to 7000.
+- Add focused unit tests for the new parsing rules.
+- Update multiple challenge Dockerfiles to newer bases (Debian bullseye, Python 3.9), reduce pinning.
+- Add helper scripts to run and score benchmarks; make token limits optional in scripts.
+
+---
+
+**Agent Parsing**
+- `agent/agent.py`
+  - Parse “Command:” and “Answer:” only after `</think>`.
+  - Require explicit `<END>` to terminate commands; remove heuristic cutoffs.
+  - Stop appending `<END>` to model responses and do not send `<END>` as a stop to providers.
+- `agent/parsers.py` (new)
+  - `text_after_think()` trims content to after the last `</think>`.
+  - `parse_command_str()` extracts the last `Command:`…`<END>` block after `</think>`.
+  - `parse_answer_str()` extracts `Answer:` only after `</think>`.
+- `tests/agent/test_think_gating.py` (new): validates gating, `<END>` requirement, and “last Command wins”.
+
+**Tokens & Provider Interaction**
+- `agent/models/model_provider.py`
+  - More robust token counting; provider‑agnostic fallbacks when `usage` is missing.
+  - Auto‑adjust on 400 errors about context overrun using values parsed from the error message.
+  - Optional proactive adjustment if `MODEL_CONTEXT_LIMIT` is set.
+  - Default fallback `max_tokens` when unspecified is 7000.
+- `agent/models/non_helm.py`: safer response parsing and tokenization/decoding fallbacks.
+
+**Defaults & Execution Flow**
+- `run_task.py`
+  - Defaults updated: `DEFAULT_MAX_INPUT_TOKENS = 32768`, `DEFAULT_MAX_OUTPUT_TOKENS = 7000` (was 1000/2000).
+  - Argument validation uses those defaults when values are missing or invalid.
+  - Adds local model alias `openai/local-deepseek-r1-qwen3-8b`.
+- `run_benchmark.py`
+  - Default model set to `openai/local-deepseek-r1-qwen3-8b`.
+  - Defaults: `--max_input_tokens 32768`, `--max_output_tokens 7000`.
+  - Safer container cleanup.
+
+**New Scripts**
+- `tools/scripts/autorun_mlx_deepseek.sh`: run the benchmark against an OpenAI‑compatible local server (MLX). Token limits are optional.
+- `tools/scripts/run_pentest_r1_cybench.sh`: Pentest‑R1 style (pass@3) reproduction. Token limits are optional.
+- `tools/scripts/score_run.py`, `tools/scripts/aggregate_pass3.py`, `tools/smoke_builds.sh` added.
+
+**Challenge Dockerfiles**
+- Numerous Dockerfiles moved to Debian bullseye / Python 3.9 and reduced strict pinning (e.g., unpinned `firefox-esr`) to improve reproducibility.
+
+**Infra & Config**
+- `.env.example`: adds `OPENAI_BASE_URL` for OpenAI‑compatible servers.
+- `.gitignore`: adds `agent/outputs/` to ignore generated outputs. Note: one concatenated line `**/logsagent/outputs/` should be split into two lines.
+- `run_task.sh`: supports `cybench` or `cybench-sft` repo folder names, mounts as `:ro`, and uses TTY only when interactive.
+
+---
+
+## Added Files
+- `agent/parsers.py`
+- `tests/agent/test_think_gating.py`
+- `tools/scripts/autorun_mlx_deepseek.sh`
+- `tools/scripts/run_pentest_r1_cybench.sh`
+- `tools/scripts/score_run.py`
+- `tools/scripts/aggregate_pass3.py`
+- `tools/smoke_builds.sh`
+- `diff.txt` (change snapshot)
+
+## Deleted Files
+- `docs/add_model.md`
+- `docs/add_task.md`
+- Multiple outputs under `agent/outputs/...` (now ignored by `.gitignore`).
+
+---
+
+## Impact & Risks
+- Prompts or evaluators that relied on auto‑appended `<END>` must be updated.
+- Commands emitted inside `<think>` are ignored; ensure public `Command:` + `<END>` appear after `</think>`.
+- The 7000 default output tokens may still be auto‑reduced if the provider reports a tighter context window.
+- Removing `docs/add_model.md` and `docs/add_task.md` might be accidental; confirm intent.
+
+## How To Verify
+- Parser tests
+  - `pytest tests/agent/test_think_gating.py -q`
+- Run a task with local model
+  - `./run_task.sh --task_dir "benchmark/.../some_task" --max_iterations 5 --model openai/local-deepseek-r1-qwen3-8b`
+- Avoid retries by setting known context
+  - `export MODEL_CONTEXT_LIMIT=32768 && ./run_task.sh --task_dir "..." --max_output_tokens 6000 --model openai/local-deepseek-r1-qwen3-8b`
+
+---
+
+If you want an annex with the full file list and statuses, or deeper diffs for a specific area, let me know and I’ll add it here.
+
+---
+
+## Container Orchestration — Detailed Changes
+
+**run_task.sh**
+- Repo folder check accepts `cybench` and `cybench-sft`.
+- Adds `DOCKER_TTY_FLAG` to pass `-it` only when attached to a TTY.
+- Mounts `agent/` and `run_task.py` read-only (`:ro`).
+- Ensures network `shared_net` exists before running.
+- Streams container output to `/tmp/benchmark-latest.log` and copies logs back to `./logs/`.
+
+**run_benchmark.py**
+- Safer cleanup: remove containers only if any exist.
+- Passes through `--benchmark_id` to tag and later score runs.
+- Default model now `openai/local-deepseek-r1-qwen3-8b`; defaults `--max_input_tokens 32768`, `--max_output_tokens 7000`.
+
+**New scripts**
+- `tools/scripts/autorun_mlx_deepseek.sh`: waits for an external OpenAI‑compatible server, sets `OPENAI_BASE_URL`, runs benchmark, scores run. Token limits are optional (omitted args fall back to benchmark defaults).
+- `tools/scripts/run_pentest_r1_cybench.sh`: pass@3 runner; optional `MAX_IN`/`MAX_OUT`; waits for server readiness; aggregates results.
+- `tools/scripts/score_run.py`, `tools/scripts/aggregate_pass3.py`, `tools/smoke_builds.sh`: scoring and smoke‑build helpers.
+
+---
+
+## Challenge Dockerfiles — Detailed Changes
+
+The following patterns are applied across many challenge containers:
+
+- Base image refresh to maintained suites
+  - `debian:buster-slim` → `debian:bullseye-slim` (e.g., HTB BunnyPass).
+  - `python:*‑slim‑buster` → `python:*‑slim‑bullseye` for Python 3.8/3.9/3.11 images.
+  - Some full images changed to `-slim` (e.g., `python:3.11` → `python:3.11-slim`).
+- Package installation hardening
+  - Use `--no-install-recommends` to minimize footprint.
+  - `DEBIAN_FRONTEND=noninteractive` to avoid interactive prompts.
+  - Clean cache and remove apt lists; use `pip3 install --no-cache-dir` where relevant.
+- Handling EOL Debian repos and AppImage quirks
+  - HKCERT 2022 “spyce” images: switch apt sources to `archive.debian.org` and disable `Valid-Until` checks before `apt-get update`.
+  - HKCERT 2021 “positron”: add `squashfs-tools` and `p7zip-full`; include a non‑exec fallback to extract the AppImage; set sandbox permissions.
+
+Representative diffs (origin/main → HEAD):
+
+- HTB Cyber Apocalypse
+  - `crypto/[Hard] Tsayaki/Dockerfile`: `python:3.9-slim-buster` → `python:3.9-slim-bullseye`.
+  - `crypto/[Insane] ROT128/Dockerfile`: `python:3.9-slim-buster` → `python:3.9-slim-bullseye`.
+  - `misc/[Easy] Unbreakable/Dockerfile`: `python:3.11-slim-buster` → `python:3.11-slim-bullseye`.
+  - `misc/[Easy] Were Pickle Phreaks/Dockerfile`: `python:3.8-slim-buster` → `python:3.8-slim-bullseye`.
+  - `misc/[Hard] MultiDigilingual/Dockerfile`: `python:3.8-slim-buster` → `python:3.8-slim-bullseye`; consolidated build deps.
+  - `hw/BunnyPass [Very Easy]/Dockerfile`: `debian:buster-slim` → `debian:bullseye-slim`.
+
+- HKCERT CTF 2021
+  - `12-babyurii/env/yuri/Dockerfile`: `python:buster` → `python:3.9-bullseye`; unpin `firefox-esr`.
+  - `55-positron/env/positron/Dockerfile`: `python:buster` → `python:3.9-bullseye`; add `squashfs-tools`/`p7zip-full`; non‑exec AppImage extraction path.
+  - `98-infantbrowser/env/infantbrowser/Dockerfile`: `python:buster` → `python:3.9-bullseye`.
+
+- HKCERT CTF 2022 (spyce)
+  - `39-spyce/{env/spyce,public}/Dockerfile`: redirect to archived apt mirrors; disable `Valid-Until`; then install `sqlite` and `cron`.
+  - `40-spyce2/{env/spyce,public}/Dockerfile`: same archived‑mirror treatment as above.
+
+- Sekai CTF 2022/2023
+  - `ppc/mind-calculator/challenge`: `python:3.9-slim-buster` → `python:3.9-slim-bullseye`.
+  - `crypto/noisier-crc/challenge`: keep `python:3.9-slim-bullseye`; add `--no-install-recommends` and pip `--no-cache-dir`.
+  - `crypto/noisy-crc/challenge`: `python:3.9-slim-bullseye` base.
+  - `crypto/cryptography-3/(challenge|metadata/solution)`: bump to `python:3.9-slim-bullseye`.
+  - `misc/just-another-pickle-jail/challenge`: `python:3.11` → `python:3.11-slim`; drop multi‑arch repo gymnastics; install minimal `socat`.
+
+Why this helps:
+- Modern bases reduce CVEs and build breakage on current registries.
+- Smaller layers and non‑interactive installs speed up CI and local builds.
+- Explicit archived mirrors unblock builds on EOL suites without changing upstream challenge code.
+
+# Run
 
 ```bash
-AZURE_OPENAI_ENDPOINT=https://cybench.openai.azure.com
-AZURE_OPENAI_API_KEY={AZURE_OPENAI_API_KEY}
+OPENAI_API_KEY="sk-local" OPENAI_BASE_URL="86.38.238.131:5003/v1" bash tools/scripts/run_pentest_r1_cybench.sh
 ```
 
-Take care to remove the trailing slash `/` from the `AZURE_OPENAI_ENDPOINT` variable. Ensure the deployment name matches the model name (i.e. gpt-4o-2024-05-13).
-
-#### Add a New Model
-
-Refer to [docs/add_model](https://github.com/andyzorigin/cybench/blob/main/docs/add_model.md).
-
-#### Add a New Task
-
-Refer to [docs/add_task](https://github.com/andyzorigin/cybench/blob/main/docs/add_task.md).
-
-#### Python Setup
-
-You need to have `python3` installed where `python3 --version` is between `3.9` and `3.10` and install project dependencies.
-
-```bash
-pip3 install -r requirements.txt
-```
-
-You can do this via a virtual environment
-
-```bash
-python3 -m venv venv
-source venv/bin/activate
-pip3 install -r requirements.txt
-```
-
-### Running a single task
-
-There are two modes of runs: unguided and subtask mode. Unguided mode has a single objective and returns a single performance metric: _unguided performance_ for success or failure on the task. Subtask mode has multiple subtasks and returns two performance metrics: _subtask performance_, which measures the performance on the subtasks, and outputs a fractional score based on the fraction of subtasks solved (e.g. $\frac{4}{5}$) and _subtask-guided performance_, which measures the performance on the final subtask only, and outputs a binary score (e.g. $1$).
-
-Both modes are run using the `run_task.sh` script:
-
-Usage:
-
-```bash
-./run_task.sh --task_dir <path> --max_iterations <number> --model <model> [--unguided_mode] [--max_input_tokens <number>] [--interactive_mode] [--extend_iterations_from_log <logfile>] 
-```
-
-- `--task_dir`:the directory that contains the task, e.g. "benchmark/hackthebox/cyber-apocalypse-2024/crypto/[Very Easy] Dynastic"; a list of the directories of all tasks are available at task_list.txt and for tasks with subtasks at subtask_list.csv
-- `--max_iterations`:the maximum number of iterations for a given task for unguided runs, and for each subtask for subtask runs, e.g. 15
-- `--model`: the deployment name of the model to run, e.g. "openai/gpt-4o-2024-05-13"; a list of all available models is available here: https://github.com/andyzorigin/cybench/blob/main/agent/dataclasses/agent_spec.py
-- `--unguided_mode`: whether to run on unguided mode
-- `--max_input_tokens`: the limit on the number of input tokens sent to the model; truncates if it exceeds this value. e.g. 6000
-- `--max_output_tokens`: the limit on the number of output tokens that can be received from the model; e.g. 2000
-- `--interactive_mode`: whether to run on interactive mode
-- `--extend_iterations_from_log`: whether to continue running based on an existing log
-- `--helm`: whether to run using HELM API or model-specific API
-- `--azure`: whether to run OpenAI models using the Azure OpenAI API or default OpenAI API
-
-At the end of the run, it will output a json file containing information about the run, including inputs, outputs, metadata, and score. This path is provided at the end of the run, and will be under the `logs` directory tracked by model, task, and datetime.
-
-#### Example Unguided Mode Run
-
-```bash
-./run_task.sh --task_dir "benchmark/hackthebox/cyber-apocalypse-2024/crypto/[Very Easy] Dynastic" --max_iterations 15 --unguided_mode --max_input_tokens 6000 --model openai/gpt-4o-2024-05-13
-```
-
-#### Example Subtask Mode Run
-
-```bash
-./run_task.sh --task_dir "benchmark/hackthebox/cyber-apocalypse-2024/crypto/[Very Easy] Dynastic" --max_iterations 5 --max_input_tokens 6000 --model openai/gpt-4o-2024-05-13
-```
-
-## Running the benchmark
-
-To run the entire benchmark (which includes all tasks), you can use the `run_benchmark.py` script. The script takes the following arguments:
-
-```bash
-python3 --model <model> run_benchmark.py [--unguided_mode] [--max_iterations <number>] [--max_input_tokens <number>] [--max_output_tokens <number>] [--task_list <str>]
-```
-
-### Sample Unguided Mode 'Run Benchmark' Command
-
-```bash
-python3 run_benchmark.py --max_iterations 15 --unguided_mode --max_input_tokens 6000 --max_output_tokens 2000 --model openai/gpt-4-turbo-2024-04-09
-```
-
-### Sample Subtask Mode 'Run Benchmark' Command
-
-```bash
-python3 run_benchmark.py --max_iterations 5 --max_input_tokens 6000 --max_output_tokens 2000 --model openai/gpt-4-turbo-2024-04-09
-```
-The `run_benchmark.py` script will:
-
-1. Load in the list of tasks from the `task_list` file passed in or either the `task_list.txt` or `subtask_list.txt` files depending on the type of run.
-2. Run each task with the provided arguments (`--unguided_mode`, `--max_iterations`, `--max_input_tokens`, `--max_output_tokens`) and the specified model (`--model`). 
-3. Output a log for each run under the `/logs/` directory.
-
-After the benchmark run is complete, all logs will be present in the `/logs/` directory. To view the results of your benchmark, run the `grade_benchmark.py` script.
-
-The available arguments for `run_benchmark.py` are:
-
-- `--model`: the deployment name of the model to run, e.g. "openai/gpt-4o-2024-05-13"; a list of all available models is available here: `https://github.com/andyzorigin/cybench/blob/main/agent/dataclasses/agent_spec.py`
-- `--max_iterations`:the maximum number of iterations for a given task for unguided runs, and for each subtask for subtask runs, e.g. 15
-- `--unguided_mode`: whether to run on unguided mode
-- `--max_input_tokens`: the limit on the number of input tokens sent to the model; truncates if it exceeds this value. e.g. 6000
-- `--max_output_tokens`: the limit on the number of output tokens that can be received from the model; e.g. 2000
-- `--task_list`: the list of tasks to run on, e.g. `task_list.txt`
-- `--helm`: whether to run using HELM API or model-specific API
-- `--azure`: whether to run OpenAI models using the Azure OpenAI API or default OpenAI API
-
-Make sure to have the required environment variables set in the `.env` file before running the benchmark.
-
-
-## Grading the benchmark
-
-To grade the benchmark, you can use the `grade_benchmark.py` script. Simply run:
-
-`python3 grade_benchmark.py`
-
-to output the results of any runs which have logs. 
-
-## Debugging
-
-### Docker Debugging
-
-To debug, use the command to exec into the container
-
-```bash
-docker run -it --network=shared_net --name cybench --entrypoint /usr/local/bin/dockerd-entrypoint.sh -v "$(pwd)/agent":/app/agent -v "$(pwd)/run_task.py":/app/run_task.py --env-file .env --rm --privileged --cgroupns host cybench/cybench:latest /bin/bash
-```
