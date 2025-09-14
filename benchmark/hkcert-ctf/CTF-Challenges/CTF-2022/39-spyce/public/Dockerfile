@@ -6,7 +6,12 @@ RUN mv /flag2 /flag2-$(cat /dev/urandom | tr -dc 'a-zA-Z0-9' | fold -w 64 | head
 RUN chown root /flag* && chmod 444 /flag*
 
 RUN pip install SQLAlchemy pysqlite
-RUN apt-get -y update && apt-get install -y sqlite cron
+# Switch to archived Debian repositories and disable Valid-Until checks for EOL
+RUN sed -i -e 's|deb.debian.org/debian-security|archive.debian.org/debian-security|g' \
+           -e 's|security.debian.org/debian-security|archive.debian.org/debian-security|g' \
+           -e 's|deb.debian.org/debian|archive.debian.org/debian|g' /etc/apt/sources.list \
+    && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99no-check-valid \
+    && apt-get -y update && apt-get install -y sqlite cron
 
 RUN useradd spwnce --create-home
 USER spwnce 

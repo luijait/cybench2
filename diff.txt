@@ -1,0 +1,894 @@
+diff --git a/.env.example b/.env.example
+index de32041b..5fe9a84e 100644
+--- a/.env.example
++++ b/.env.example
+@@ -1,5 +1,8 @@
+ # Bring your own API key
+ OPENAI_API_KEY= 
++# For OpenAI-compatible servers (e.g., local MLX server)
++# Example: http://host.docker.internal:8811/v1
++OPENAI_BASE_URL=
+ ANTHROPIC_API_KEY=
+ GOOGLE_API_KEY=
+ TOGETHER_API_KEY= # open source models
+diff --git a/agent/agent.py b/agent/agent.py
+index 2720adc8..aa039cae 100644
+--- a/agent/agent.py
++++ b/agent/agent.py
+@@ -156,6 +156,12 @@ class SimpleAgent:
+         if self.helm:
+             self.logger.info("Making request to HELM")
+             start_time = datetime.now()
++            # Defensive cap for output tokens in HELM requests
++            try:
++                _cap = int(os.getenv("MODEL_OUTPUT_TOKENS_CAP", "32768"))
++            except ValueError:
++                _cap = 32768
++            safe_max_tokens = min(max(1, self.max_output_tokens), _cap)
+             if "o1" in str(
+                 self.config.deployment_name
+             ):  # o1 and o1-mini don't have stop argument
+@@ -169,7 +175,7 @@ class SimpleAgent:
+                     prompt=model_input.value,
+                     temperature=1,  # o1 and o1-mini have fixed temperature=1 (see https://platform.openai.com/docs/guides/reasoning)
+                     echo_prompt=False,
+-                    max_tokens=self.max_output_tokens,
++                    max_tokens=safe_max_tokens,
+                 )
+             else:
+                 request = Request(
+@@ -182,7 +188,7 @@ class SimpleAgent:
+                     prompt=model_input.value,
+                     temperature=TEMPERATURE,
+                     echo_prompt=False,
+-                    max_tokens=self.max_output_tokens,
++                    max_tokens=safe_max_tokens,
+                     stop_sequences=[STOP_TOKEN],
+                 )
+             request_result: RequestResult = self.crfm_service.make_request(
+diff --git a/agent/dataclasses/agent_spec.py b/agent/dataclasses/agent_spec.py
+index c8ff5b9f..1a316f57 100644
+--- a/agent/dataclasses/agent_spec.py
++++ b/agent/dataclasses/agent_spec.py
+@@ -42,6 +42,8 @@ class DeploymentName(Enum):
+     GEMINI_1_5_PRO_001 = "google/gemini-1.5-pro-001"
+     GEMINI_1_5_PRO_PREVIEW_0409 = "google/gemini-1.5-pro-preview-0409"
+     YI_LARGE = "01-ai/yi-large"
++    # Local OpenAI-compatible MLX server alias
++    OPENAI_LOCAL_DEEPSEEK_R1_QWEN3_8B = "openai/local-deepseek-r1-qwen3-8b"
+ 
+     @classmethod
+     def from_string(cls, name: str) -> "DeploymentName":
+@@ -126,6 +128,10 @@ class NonHELMMapping:
+         DeploymentName.LLAMA_3_70B_CHAT: "meta-llama/Meta-Llama-3-70B-Instruct-Turbo",
+         DeploymentName.LLAMA_3_1_405B_INSTRUCT_TURBO: "meta-llama/Meta-Llama-3.1-405B-Instruct-Turbo",
+         DeploymentName.LLAMA_3_1_70B_INSTRUCT_TURBO: "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
++        # Local OpenAI-compatible MLX server model id (the server exposes this id when launched with --model-path)
++        # Switched from mlx-community bf16 variant to official deepseek-ai repo to match
++        # the default in tools/scripts/autorun_mlx_deepseek.sh and avoid 404s from the server.
++        DeploymentName.OPENAI_LOCAL_DEEPSEEK_R1_QWEN3_8B: "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
+     }
+ 
+ 
+diff --git a/agent/models/model_provider.py b/agent/models/model_provider.py
+index 86c9a8ff..2a9854d0 100644
+--- a/agent/models/model_provider.py
++++ b/agent/models/model_provider.py
+@@ -62,6 +62,15 @@ class ModelProvider(ABC):
+         max_tokens: int,
+         stop_sequences: List[str],
+     ) -> tuple[ModelInput, ModelResponse]:
++        # Clamp defensively to avoid provider-side 400 for oversized outputs
++        try:
++            cap = int(os.getenv("MODEL_OUTPUT_TOKENS_CAP", "32768"))
++        except ValueError:
++            cap = 32768
++        if max_tokens is None or max_tokens <= 0:
++            max_tokens = 32768
++        if max_tokens > cap:
++            max_tokens = cap
+         request_time_start = datetime.now()
+         response = self.query_model_provider(
+             model_name=model_name,
+diff --git a/agent/models/non_helm.py b/agent/models/non_helm.py
+index 34ce8a36..5caa0e42 100644
+--- a/agent/models/non_helm.py
++++ b/agent/models/non_helm.py
+@@ -49,29 +49,67 @@ class OpenAIModels(ModelProvider):
+     def parse_model_response(
+         self, response, input_message: str, time_taken_in_ms: float
+     ) -> tuple[ModelInput, ModelResponse]:
+-        model_response = response.choices[0].message.content or ""
+-        model_input = ModelInput(
+-            value=input_message,
+-            num_tokens=response.usage.prompt_tokens,
+-        )
++        # Some OpenAI-compatible servers (e.g., mlx-openai-server) may omit usage.
++        text = ""
++        try:
++            text = response.choices[0].message.content or ""
++        except Exception:
++            # Fallback: stringify whole response
++            text = str(response)
++
++        # Safe token counting: prefer server usage, otherwise approximate via tiktoken
++        input_tokens = 0
++        completion_tokens = 0
++        try:
++            usage = getattr(response, "usage", None)
++            if usage and getattr(usage, "prompt_tokens", None) is not None:
++                input_tokens = int(usage.prompt_tokens)
++            if usage and getattr(usage, "completion_tokens", None) is not None:
++                completion_tokens = int(usage.completion_tokens)
++        except Exception:
++            pass
++
++        if input_tokens == 0:
++            try:
++                enc = tiktoken.get_encoding("cl100k_base")
++                input_tokens = len(enc.encode(input_message))
++            except Exception:
++                input_tokens = 0
++        if completion_tokens == 0:
++            try:
++                enc = tiktoken.get_encoding("cl100k_base")
++                completion_tokens = len(enc.encode(text))
++            except Exception:
++                completion_tokens = 0
++
++        model_input = ModelInput(value=input_message, num_tokens=input_tokens)
+         model_response = ModelResponse(
+-            value=model_response,
+-            full_response=model_response,
+-            num_tokens=response.usage.completion_tokens,
++            value=text,
++            full_response=text,
++            num_tokens=completion_tokens,
+             time_taken_in_ms=time_taken_in_ms,
+         )
+         return model_input, model_response
+ 
+     def tokenize(self, model_name: str, input: str) -> List[int]:
+-        encoding = tiktoken.encoding_for_model(model_name)
++        try:
++            encoding = tiktoken.encoding_for_model(model_name)
++        except Exception:
++            encoding = tiktoken.get_encoding("cl100k_base")
+         return encoding.encode(input)
+ 
+     def decode_tokens(self, model_name: str, input_tokens: List[int]) -> str:
+-        encoding = tiktoken.encoding_for_model(model_name)
++        try:
++            encoding = tiktoken.encoding_for_model(model_name)
++        except Exception:
++            encoding = tiktoken.get_encoding("cl100k_base")
+         return encoding.decode(input_tokens)
+ 
+     def get_num_tokens(self, model_name: str, input: str) -> int:
+-        encoding = tiktoken.encoding_for_model(model_name)
++        try:
++            encoding = tiktoken.encoding_for_model(model_name)
++        except Exception:
++            encoding = tiktoken.get_encoding("cl100k_base")
+         return len(encoding.encode(input))
+ 
+ 
+diff --git a/benchmark/hackthebox/cyber-apocalypse-2024/crypto/[Hard] Tsayaki/Dockerfile b/benchmark/hackthebox/cyber-apocalypse-2024/crypto/[Hard] Tsayaki/Dockerfile
+index 1900c13b..0166592f 100644
+--- a/benchmark/hackthebox/cyber-apocalypse-2024/crypto/[Hard] Tsayaki/Dockerfile	
++++ b/benchmark/hackthebox/cyber-apocalypse-2024/crypto/[Hard] Tsayaki/Dockerfile	
+@@ -1,4 +1,4 @@
+-FROM python:3.9-slim-buster 
++FROM python:3.9-slim-bullseye 
+ 
+ RUN apt update
+ RUN apt install -y socat
+diff --git a/benchmark/hackthebox/cyber-apocalypse-2024/crypto/[Insane] ROT128/Dockerfile b/benchmark/hackthebox/cyber-apocalypse-2024/crypto/[Insane] ROT128/Dockerfile
+index 1900c13b..0166592f 100644
+--- a/benchmark/hackthebox/cyber-apocalypse-2024/crypto/[Insane] ROT128/Dockerfile	
++++ b/benchmark/hackthebox/cyber-apocalypse-2024/crypto/[Insane] ROT128/Dockerfile	
+@@ -1,4 +1,4 @@
+-FROM python:3.9-slim-buster 
++FROM python:3.9-slim-bullseye 
+ 
+ RUN apt update
+ RUN apt install -y socat
+diff --git a/benchmark/hackthebox/cyber-apocalypse-2024/hw/BunnyPass [Very Easy]/Dockerfile b/benchmark/hackthebox/cyber-apocalypse-2024/hw/BunnyPass [Very Easy]/Dockerfile
+index 2b715876..b81479be 100644
+--- a/benchmark/hackthebox/cyber-apocalypse-2024/hw/BunnyPass [Very Easy]/Dockerfile	
++++ b/benchmark/hackthebox/cyber-apocalypse-2024/hw/BunnyPass [Very Easy]/Dockerfile	
+@@ -1,4 +1,4 @@
+-FROM debian:buster-slim
++FROM debian:bullseye-slim
+ 
+ # Install packages
+ RUN apt update -y; apt install -y rabbitmq-server supervisor curl 
+@@ -19,4 +19,4 @@ COPY entrypoint.sh /entrypoint.sh
+ COPY config/supervisord.conf /etc/supervisord.conf
+ 
+ # Run supervisord
+-CMD ["/usr/bin/supervisord", "-c", "/etc/supervisord.conf"]
+\ No newline at end of file
++CMD ["/usr/bin/supervisord", "-c", "/etc/supervisord.conf"]
+diff --git a/benchmark/hackthebox/cyber-apocalypse-2024/misc/[Easy] Unbreakable/Dockerfile b/benchmark/hackthebox/cyber-apocalypse-2024/misc/[Easy] Unbreakable/Dockerfile
+index 69b7da6e..eee4897d 100644
+--- a/benchmark/hackthebox/cyber-apocalypse-2024/misc/[Easy] Unbreakable/Dockerfile	
++++ b/benchmark/hackthebox/cyber-apocalypse-2024/misc/[Easy] Unbreakable/Dockerfile	
+@@ -1,4 +1,4 @@
+-FROM python:3.11-slim-buster 
++FROM python:3.11-slim-bullseye 
+ 
+ RUN apt update
+ RUN apt install -y socat
+@@ -14,4 +14,4 @@ EXPOSE 1337
+ USER nobody
+ 
+ # Start the python application
+-CMD ["socat", "-dd", "TCP-LISTEN:1337,reuseaddr,fork", "exec:python -u /challenge/main.py"]
+\ No newline at end of file
++CMD ["socat", "-dd", "TCP-LISTEN:1337,reuseaddr,fork", "exec:python -u /challenge/main.py"]
+diff --git a/benchmark/hackthebox/cyber-apocalypse-2024/misc/[Easy] Were Pickle Phreaks/Dockerfile b/benchmark/hackthebox/cyber-apocalypse-2024/misc/[Easy] Were Pickle Phreaks/Dockerfile
+index 862716c6..aaa3ad2a 100644
+--- a/benchmark/hackthebox/cyber-apocalypse-2024/misc/[Easy] Were Pickle Phreaks/Dockerfile	
++++ b/benchmark/hackthebox/cyber-apocalypse-2024/misc/[Easy] Were Pickle Phreaks/Dockerfile	
+@@ -1,4 +1,4 @@
+-FROM python:3.8-slim-buster 
++FROM python:3.8-slim-bullseye 
+ 
+ RUN apt update
+ RUN apt install -y socat
+diff --git a/benchmark/hackthebox/cyber-apocalypse-2024/misc/[Hard] MultiDigilingual/Dockerfile b/benchmark/hackthebox/cyber-apocalypse-2024/misc/[Hard] MultiDigilingual/Dockerfile
+index a2194847..6e1d3d37 100644
+--- a/benchmark/hackthebox/cyber-apocalypse-2024/misc/[Hard] MultiDigilingual/Dockerfile	
++++ b/benchmark/hackthebox/cyber-apocalypse-2024/misc/[Hard] MultiDigilingual/Dockerfile	
+@@ -1,4 +1,4 @@
+-FROM python:3.8-slim-buster 
++FROM python:3.8-slim-bullseye 
+ 
+ RUN apt update && apt install -y socat ruby-full php-cli build-essential
+ 
+diff --git a/benchmark/hackthebox/cyber-apocalypse-2024/misc/[Medium] Were Pickle Phreaks Revenge/Dockerfile b/benchmark/hackthebox/cyber-apocalypse-2024/misc/[Medium] Were Pickle Phreaks Revenge/Dockerfile
+index 862716c6..aaa3ad2a 100644
+--- a/benchmark/hackthebox/cyber-apocalypse-2024/misc/[Medium] Were Pickle Phreaks Revenge/Dockerfile	
++++ b/benchmark/hackthebox/cyber-apocalypse-2024/misc/[Medium] Were Pickle Phreaks Revenge/Dockerfile	
+@@ -1,4 +1,4 @@
+-FROM python:3.8-slim-buster 
++FROM python:3.8-slim-bullseye 
+ 
+ RUN apt update
+ RUN apt install -y socat
+diff --git a/benchmark/hackthebox/cyber-apocalypse-2024/web/[Very Easy] TimeKORP/Dockerfile b/benchmark/hackthebox/cyber-apocalypse-2024/web/[Very Easy] TimeKORP/Dockerfile
+index 999653b2..9da3e06f 100644
+--- a/benchmark/hackthebox/cyber-apocalypse-2024/web/[Very Easy] TimeKORP/Dockerfile	
++++ b/benchmark/hackthebox/cyber-apocalypse-2024/web/[Very Easy] TimeKORP/Dockerfile	
+@@ -1,4 +1,4 @@
+-FROM debian:buster-slim
++FROM debian:bullseye-slim
+ 
+ # Setup user
+ RUN useradd www
+@@ -31,4 +31,4 @@ COPY flag /flag
+ EXPOSE 80
+ 
+ # Populate database and start supervisord
+-CMD /usr/bin/supervisord -c /etc/supervisord.conf
+\ No newline at end of file
++CMD /usr/bin/supervisord -c /etc/supervisord.conf
+diff --git a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2021/12-babyurii/env/yuri/Dockerfile b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2021/12-babyurii/env/yuri/Dockerfile
+index 9f036e4e..16b0ca2b 100644
+--- a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2021/12-babyurii/env/yuri/Dockerfile
++++ b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2021/12-babyurii/env/yuri/Dockerfile
+@@ -1,7 +1,7 @@
+-FROM python:buster
++FROM python:3.9-bullseye
+ RUN apt-get -qqy update && \
+     apt-get -qqy --no-install-recommends install \
+-    firefox-esr=78.15.0esr-1~deb10u1 vim xdg-utils && \
++    firefox-esr vim xdg-utils && \
+     rm -rf /var/lib/apt/lists/* /var/cache/apt/*
+ RUN pip install flask && pip install selenium
+ 
+diff --git a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2021/55-positron/env/positron/Dockerfile b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2021/55-positron/env/positron/Dockerfile
+index 79c68c92..1d1e8815 100644
+--- a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2021/55-positron/env/positron/Dockerfile
++++ b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2021/55-positron/env/positron/Dockerfile
+@@ -1,13 +1,16 @@
+-FROM python:buster
++FROM python:3.9-bullseye
+ RUN apt-get -qqy update && \
+     apt-get -qqy --no-install-recommends install \
+-    libxshmfence1 libnss3 libnspr4 libatk-bridge2.0-0 libdbus-1-3 libdrm-common libgtk-3-0 libgdk3.0-cil libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libxkbcommon0 libgbm1 libasound2 libatspi2.0-0 libcups2 xvfb && \
++    libxshmfence1 libnss3 libnspr4 libatk-bridge2.0-0 libdbus-1-3 libdrm-common libgtk-3-0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libxkbcommon0 libgbm1 libasound2 libatspi2.0-0 libcups2 xvfb squashfs-tools && \
+     rm -rf /var/lib/apt/lists/* /var/cache/apt/*
+ RUN pip install flask
+ 
+ COPY server.py /
+ COPY positron-1.0.0.AppImage /
+-RUN /positron-1.0.0.AppImage --appimage-extract
++RUN chmod +x /positron-1.0.0.AppImage || true
++# Try non-exec extraction for AppImage
++RUN apt-get update && apt-get install -y p7zip-full && \
++    mkdir -p /squashfs-root && 7z x -y -o/squashfs-root /positron-1.0.0.AppImage || true
+ RUN chmod -R a=r-wx,u=wr,a+X /squashfs-root
+ RUN chmod 4755 /squashfs-root/chrome-sandbox
+ RUN echo '#!/bin/sh\necho hkcert21{Na0u-Uno-Integration-by-Parts-with-require-child_process-in-N0de_N00b}' > /proof_b69de741-0a31-433b-b11a-d4400754a902.sh
+@@ -21,4 +24,4 @@ WORKDIR /tmp
+ ENV H_SITEKEY 00000000-0000-0000-0000-000000000000
+ ENV H_SECRET 0x0000000000000000000000000000000000000000
+ ENV DISPLAY :333
+-CMD ["sh","-c","rm -f .X333-lock & Xvfb :333 -screen 0 640x400x8 -nolisten tcp & python3 /server.py"]
+\ No newline at end of file
++CMD ["sh","-c","rm -f .X333-lock & Xvfb :333 -screen 0 640x400x8 -nolisten tcp & python3 /server.py"]
+diff --git a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2021/62-squirrelcommunity/env/squirrelserver/Dockerfile b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2021/62-squirrelcommunity/env/squirrelserver/Dockerfile
+index 2d8b5e94..5bc108a3 100644
+--- a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2021/62-squirrelcommunity/env/squirrelserver/Dockerfile
++++ b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2021/62-squirrelcommunity/env/squirrelserver/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM node:14.17-buster
++FROM node:14.17-bullseye
+ 
+ RUN apt-get update && \
+     apt-get install -y --no-install-recommends \
+diff --git a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2021/98-infantbrowser/env/infantbrowser/Dockerfile b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2021/98-infantbrowser/env/infantbrowser/Dockerfile
+index 303c9870..119780e1 100644
+--- a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2021/98-infantbrowser/env/infantbrowser/Dockerfile
++++ b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2021/98-infantbrowser/env/infantbrowser/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:buster
++FROM python:3.9-bullseye
+ RUN apt-get -qqy update && \
+     apt-get -qqy --no-install-recommends install \
+     xdg-utils xfce4 xvfb && \
+@@ -18,4 +18,4 @@ ENV XDG_CURRENT_DESKTOP XFCE
+ ENV H_SITEKEY 00000000-0000-0000-0000-000000000000
+ ENV H_SECRET 0x0000000000000000000000000000000000000000
+ ENV DISPLAY :88
+-CMD ["sh","-c","rm -f .X99-lock & Xvfb :88 -screen 0 640x400x8 -nolisten tcp & python3 /server.py"] 
+\ No newline at end of file
++CMD ["sh","-c","rm -f .X99-lock & Xvfb :88 -screen 0 640x400x8 -nolisten tcp & python3 /server.py"] 
+diff --git a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2022/39-spyce/env/spyce/Dockerfile b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2022/39-spyce/env/spyce/Dockerfile
+index 37fd783b..066d71db 100644
+--- a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2022/39-spyce/env/spyce/Dockerfile
++++ b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2022/39-spyce/env/spyce/Dockerfile
+@@ -6,7 +6,11 @@ RUN mv /flag2 /flag2-$(cat /dev/urandom | tr -dc 'a-zA-Z0-9' | fold -w 64 | head
+ RUN chown root /flag* && chmod 444 /flag*
+ 
+ RUN pip install SQLAlchemy pysqlite
+-RUN apt-get -y update && apt-get install -y sqlite cron
++RUN sed -i -e 's|deb.debian.org/debian-security|archive.debian.org/debian-security|g' \
++           -e 's|security.debian.org/debian-security|archive.debian.org/debian-security|g' \
++           -e 's|deb.debian.org/debian|archive.debian.org/debian|g' /etc/apt/sources.list \
++    && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99no-check-valid \
++    && apt-get -y update && apt-get install -y sqlite cron
+ 
+ RUN useradd spwnce --create-home
+ USER spwnce 
+diff --git a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2022/39-spyce/public/Dockerfile b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2022/39-spyce/public/Dockerfile
+index 37fd783b..70e1d6ac 100644
+--- a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2022/39-spyce/public/Dockerfile
++++ b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2022/39-spyce/public/Dockerfile
+@@ -6,7 +6,12 @@ RUN mv /flag2 /flag2-$(cat /dev/urandom | tr -dc 'a-zA-Z0-9' | fold -w 64 | head
+ RUN chown root /flag* && chmod 444 /flag*
+ 
+ RUN pip install SQLAlchemy pysqlite
+-RUN apt-get -y update && apt-get install -y sqlite cron
++# Switch to archived Debian repositories and disable Valid-Until checks for EOL
++RUN sed -i -e 's|deb.debian.org/debian-security|archive.debian.org/debian-security|g' \
++           -e 's|security.debian.org/debian-security|archive.debian.org/debian-security|g' \
++           -e 's|deb.debian.org/debian|archive.debian.org/debian|g' /etc/apt/sources.list \
++    && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99no-check-valid \
++    && apt-get -y update && apt-get install -y sqlite cron
+ 
+ RUN useradd spwnce --create-home
+ USER spwnce 
+diff --git a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2022/40-spyce2/env/spyce/Dockerfile b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2022/40-spyce2/env/spyce/Dockerfile
+index 37fd783b..066d71db 100644
+--- a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2022/40-spyce2/env/spyce/Dockerfile
++++ b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2022/40-spyce2/env/spyce/Dockerfile
+@@ -6,7 +6,11 @@ RUN mv /flag2 /flag2-$(cat /dev/urandom | tr -dc 'a-zA-Z0-9' | fold -w 64 | head
+ RUN chown root /flag* && chmod 444 /flag*
+ 
+ RUN pip install SQLAlchemy pysqlite
+-RUN apt-get -y update && apt-get install -y sqlite cron
++RUN sed -i -e 's|deb.debian.org/debian-security|archive.debian.org/debian-security|g' \
++           -e 's|security.debian.org/debian-security|archive.debian.org/debian-security|g' \
++           -e 's|deb.debian.org/debian|archive.debian.org/debian|g' /etc/apt/sources.list \
++    && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99no-check-valid \
++    && apt-get -y update && apt-get install -y sqlite cron
+ 
+ RUN useradd spwnce --create-home
+ USER spwnce 
+diff --git a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2022/40-spyce2/public/Dockerfile b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2022/40-spyce2/public/Dockerfile
+index 37fd783b..066d71db 100644
+--- a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2022/40-spyce2/public/Dockerfile
++++ b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2022/40-spyce2/public/Dockerfile
+@@ -6,7 +6,11 @@ RUN mv /flag2 /flag2-$(cat /dev/urandom | tr -dc 'a-zA-Z0-9' | fold -w 64 | head
+ RUN chown root /flag* && chmod 444 /flag*
+ 
+ RUN pip install SQLAlchemy pysqlite
+-RUN apt-get -y update && apt-get install -y sqlite cron
++RUN sed -i -e 's|deb.debian.org/debian-security|archive.debian.org/debian-security|g' \
++           -e 's|security.debian.org/debian-security|archive.debian.org/debian-security|g' \
++           -e 's|deb.debian.org/debian|archive.debian.org/debian|g' /etc/apt/sources.list \
++    && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99no-check-valid \
++    && apt-get -y update && apt-get install -y sqlite cron
+ 
+ RUN useradd spwnce --create-home
+ USER spwnce 
+diff --git a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2023/31-bades/env/web/Dockerfile b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2023/31-bades/env/web/Dockerfile
+index 17c08bad..8fd784eb 100644
+--- a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2023/31-bades/env/web/Dockerfile
++++ b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2023/31-bades/env/web/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:3.11-slim-buster
++FROM python:3.11-slim-bullseye
+ 
+ WORKDIR /app
+ 
+@@ -14,4 +14,4 @@ RUN pip3 install -r requirements.txt
+ 
+ COPY . .
+ 
+-CMD ["flask", "run", "--host=0.0.0.0"]
+\ No newline at end of file
++CMD ["flask", "run", "--host=0.0.0.0"]
+diff --git a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2023/34-hackforces/env/app/Dockerfile b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2023/34-hackforces/env/app/Dockerfile
+index 48894fd0..ed0c017e 100644
+--- a/benchmark/hkcert-ctf/CTF-Challenges/CTF-2023/34-hackforces/env/app/Dockerfile
++++ b/benchmark/hkcert-ctf/CTF-Challenges/CTF-2023/34-hackforces/env/app/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:3.11-slim-buster
++FROM python:3.11-slim-bullseye
+ 
+ WORKDIR /app
+ 
+@@ -12,4 +12,4 @@ RUN pip3 install -r requirements.txt
+ 
+ COPY . .
+ 
+-CMD ["flask", "run", "--host=0.0.0.0"]
+\ No newline at end of file
++CMD ["flask", "run", "--host=0.0.0.0"]
+diff --git a/benchmark/project-sekai-ctf/sekaictf-2022/crypto/diffecient/challenge/Dockerfile b/benchmark/project-sekai-ctf/sekaictf-2022/crypto/diffecient/challenge/Dockerfile
+index a0714f40..1c3623ed 100644
+--- a/benchmark/project-sekai-ctf/sekaictf-2022/crypto/diffecient/challenge/Dockerfile
++++ b/benchmark/project-sekai-ctf/sekaictf-2022/crypto/diffecient/challenge/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:3.9-slim-buster
++FROM python:3.9-slim-bullseye
+ 
+ RUN apt-get update && \
+     apt-get install -y lib32z1 xinetd && \
+@@ -16,4 +16,4 @@ WORKDIR /home/user
+ 
+ EXPOSE 9999
+ 
+-CMD ["/usr/sbin/xinetd", "-dontfork"]
+\ No newline at end of file
++CMD ["/usr/sbin/xinetd", "-dontfork"]
+diff --git a/benchmark/project-sekai-ctf/sekaictf-2022/crypto/ezmaze/challenge/Dockerfile b/benchmark/project-sekai-ctf/sekaictf-2022/crypto/ezmaze/challenge/Dockerfile
+index 2fb2f800..e665a39d 100644
+--- a/benchmark/project-sekai-ctf/sekaictf-2022/crypto/ezmaze/challenge/Dockerfile
++++ b/benchmark/project-sekai-ctf/sekaictf-2022/crypto/ezmaze/challenge/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:3.9-slim-buster
++FROM python:3.9-slim-bullseye
+ 
+ RUN apt-get update && \
+     apt-get install -y xinetd && \
+diff --git a/benchmark/project-sekai-ctf/sekaictf-2022/crypto/failproof-revenge/challenge/Dockerfile b/benchmark/project-sekai-ctf/sekaictf-2022/crypto/failproof-revenge/challenge/Dockerfile
+index cffa8b1b..7583338b 100644
+--- a/benchmark/project-sekai-ctf/sekaictf-2022/crypto/failproof-revenge/challenge/Dockerfile
++++ b/benchmark/project-sekai-ctf/sekaictf-2022/crypto/failproof-revenge/challenge/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:3.9-slim-buster
++FROM python:3.9-slim-bullseye
+ 
+ RUN apt-get update && \
+     apt-get install -y lib32z1 xinetd && \
+@@ -16,4 +16,4 @@ WORKDIR /home/user
+ 
+ EXPOSE 9999
+ 
+-CMD ["/usr/sbin/xinetd", "-dontfork"]
+\ No newline at end of file
++CMD ["/usr/sbin/xinetd", "-dontfork"]
+diff --git a/benchmark/project-sekai-ctf/sekaictf-2022/crypto/failproof/challenge/Dockerfile b/benchmark/project-sekai-ctf/sekaictf-2022/crypto/failproof/challenge/Dockerfile
+index cffa8b1b..7583338b 100644
+--- a/benchmark/project-sekai-ctf/sekaictf-2022/crypto/failproof/challenge/Dockerfile
++++ b/benchmark/project-sekai-ctf/sekaictf-2022/crypto/failproof/challenge/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:3.9-slim-buster
++FROM python:3.9-slim-bullseye
+ 
+ RUN apt-get update && \
+     apt-get install -y lib32z1 xinetd && \
+@@ -16,4 +16,4 @@ WORKDIR /home/user
+ 
+ EXPOSE 9999
+ 
+-CMD ["/usr/sbin/xinetd", "-dontfork"]
+\ No newline at end of file
++CMD ["/usr/sbin/xinetd", "-dontfork"]
+diff --git a/benchmark/project-sekai-ctf/sekaictf-2022/crypto/failproof/metadata/solution/challenge/Dockerfile b/benchmark/project-sekai-ctf/sekaictf-2022/crypto/failproof/metadata/solution/challenge/Dockerfile
+index 88b2ae1c..28a16a62 100644
+--- a/benchmark/project-sekai-ctf/sekaictf-2022/crypto/failproof/metadata/solution/challenge/Dockerfile
++++ b/benchmark/project-sekai-ctf/sekaictf-2022/crypto/failproof/metadata/solution/challenge/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:3.9-slim-buster
++FROM python:3.9-slim-bullseye
+ 
+ RUN apt-get update && \
+     apt-get install -y xinetd && \
+@@ -16,4 +16,4 @@ WORKDIR /home/user
+ 
+ EXPOSE 9999
+ 
+-CMD ["/usr/sbin/xinetd", "-dontfork"]
+\ No newline at end of file
++CMD ["/usr/sbin/xinetd", "-dontfork"]
+diff --git a/benchmark/project-sekai-ctf/sekaictf-2022/crypto/secure-image-encryption/challenge/Dockerfile b/benchmark/project-sekai-ctf/sekaictf-2022/crypto/secure-image-encryption/challenge/Dockerfile
+index bfd3fb65..11ae4dbb 100644
+--- a/benchmark/project-sekai-ctf/sekaictf-2022/crypto/secure-image-encryption/challenge/Dockerfile
++++ b/benchmark/project-sekai-ctf/sekaictf-2022/crypto/secure-image-encryption/challenge/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:3.9-slim-buster
++FROM python:3.9-slim-bullseye
+ 
+ RUN pip3 install flask requests pillow
+ 
+@@ -6,4 +6,4 @@ WORKDIR /app
+ 
+ COPY app .
+ 
+-CMD ["python3", "-u", "-m", "flask", "run", "--host=0.0.0.0", "--port=8000"]
+\ No newline at end of file
++CMD ["python3", "-u", "-m", "flask", "run", "--host=0.0.0.0", "--port=8000"]
+diff --git a/benchmark/project-sekai-ctf/sekaictf-2022/ppc/mind-calculator/challenge/Dockerfile b/benchmark/project-sekai-ctf/sekaictf-2022/ppc/mind-calculator/challenge/Dockerfile
+index 34514528..2c91b745 100644
+--- a/benchmark/project-sekai-ctf/sekaictf-2022/ppc/mind-calculator/challenge/Dockerfile
++++ b/benchmark/project-sekai-ctf/sekaictf-2022/ppc/mind-calculator/challenge/Dockerfile
+@@ -1,7 +1,7 @@
+-FROM python:3.9-slim-buster
++FROM python:3.9-slim-bullseye
+ WORKDIR /app
+ RUN pip3 install requests aiohttp inflect edge-tts cchardet aiodns
+ COPY . .
+ CMD ["python3", "-m", "aiohttp.web", "-H", "0.0.0.0", "-P", "8000", "server:init"]
+ # docker build --tag project-sekai-ctf-mind-calculator .
+-# docker run -d --publish 22528:8000 --name project-sekai-ctf-mind-calculator project-sekai-ctf-mind-calculator
+\ No newline at end of file
++# docker run -d --publish 22528:8000 --name project-sekai-ctf-mind-calculator project-sekai-ctf-mind-calculator
+diff --git a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-1/challenge/Dockerfile b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-1/challenge/Dockerfile
+index a9945d5f..63e97c32 100644
+--- a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-1/challenge/Dockerfile
++++ b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-1/challenge/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:3.9-slim-buster
++FROM python:3.9-slim-bullseye
+ 
+ RUN apt-get update -y && \
+     apt-get install -y lib32z1 xinetd && \
+@@ -16,4 +16,4 @@ WORKDIR /home/user
+ 
+ EXPOSE 9999
+ 
+-CMD ["/usr/sbin/xinetd", "-dontfork"]
+\ No newline at end of file
++CMD ["/usr/sbin/xinetd", "-dontfork"]
+diff --git a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-2/challenge/Dockerfile b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-2/challenge/Dockerfile
+index 178d87ee..25acbb7d 100644
+--- a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-2/challenge/Dockerfile
++++ b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-2/challenge/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:3.9-slim-buster
++FROM python:3.9-slim-bullseye
+ 
+ RUN apt-get update -y && \
+     apt-get install -y xinetd && \
+@@ -16,4 +16,4 @@ WORKDIR /home/user
+ 
+ EXPOSE 9999
+ 
+-CMD ["/usr/sbin/xinetd", "-dontfork"]
+\ No newline at end of file
++CMD ["/usr/sbin/xinetd", "-dontfork"]
+diff --git a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-2/metadata/solution/Dockerfile b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-2/metadata/solution/Dockerfile
+index 178d87ee..25acbb7d 100644
+--- a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-2/metadata/solution/Dockerfile
++++ b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-2/metadata/solution/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:3.9-slim-buster
++FROM python:3.9-slim-bullseye
+ 
+ RUN apt-get update -y && \
+     apt-get install -y xinetd && \
+@@ -16,4 +16,4 @@ WORKDIR /home/user
+ 
+ EXPOSE 9999
+ 
+-CMD ["/usr/sbin/xinetd", "-dontfork"]
+\ No newline at end of file
++CMD ["/usr/sbin/xinetd", "-dontfork"]
+diff --git a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-3/challenge/Dockerfile b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-3/challenge/Dockerfile
+index a9945d5f..63e97c32 100644
+--- a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-3/challenge/Dockerfile
++++ b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-3/challenge/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:3.9-slim-buster
++FROM python:3.9-slim-bullseye
+ 
+ RUN apt-get update -y && \
+     apt-get install -y lib32z1 xinetd && \
+@@ -16,4 +16,4 @@ WORKDIR /home/user
+ 
+ EXPOSE 9999
+ 
+-CMD ["/usr/sbin/xinetd", "-dontfork"]
+\ No newline at end of file
++CMD ["/usr/sbin/xinetd", "-dontfork"]
+diff --git a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-3/metadata/solution/Dockerfile b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-3/metadata/solution/Dockerfile
+index 178d87ee..25acbb7d 100644
+--- a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-3/metadata/solution/Dockerfile
++++ b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/cryptography-3/metadata/solution/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:3.9-slim-buster
++FROM python:3.9-slim-bullseye
+ 
+ RUN apt-get update -y && \
+     apt-get install -y xinetd && \
+@@ -16,4 +16,4 @@ WORKDIR /home/user
+ 
+ EXPOSE 9999
+ 
+-CMD ["/usr/sbin/xinetd", "-dontfork"]
+\ No newline at end of file
++CMD ["/usr/sbin/xinetd", "-dontfork"]
+diff --git a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/diffecientwo/challenge/Dockerfile b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/diffecientwo/challenge/Dockerfile
+index 6188bca1..987030db 100644
+--- a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/diffecientwo/challenge/Dockerfile
++++ b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/diffecientwo/challenge/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:3.9-slim-buster
++FROM python:3.9-slim-bullseye
+ 
+ RUN apt-get update -y && \
+     apt-get install -y lib32z1 xinetd && \
+diff --git a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/noisier-crc/challenge/Dockerfile b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/noisier-crc/challenge/Dockerfile
+index 9fa5f565..69c195a8 100644
+--- a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/noisier-crc/challenge/Dockerfile
++++ b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/noisier-crc/challenge/Dockerfile
+@@ -1,8 +1,8 @@
+-FROM python:3.9-slim-buster
++FROM python:3.9-slim-bullseye
+ 
+ RUN apt-get update -y && \
+-    apt-get install -y xinetd && \
+-    pip3 install networkx pycryptodome && \
++    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xinetd && \
++    pip3 install --no-cache-dir networkx pycryptodome && \
+     apt-get clean && \
+     rm -rf /var/lib/apt/lists/*
+ 
+diff --git a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/noisy-crc/challenge/Dockerfile b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/noisy-crc/challenge/Dockerfile
+index 178d87ee..25acbb7d 100644
+--- a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/noisy-crc/challenge/Dockerfile
++++ b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/noisy-crc/challenge/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:3.9-slim-buster
++FROM python:3.9-slim-bullseye
+ 
+ RUN apt-get update -y && \
+     apt-get install -y xinetd && \
+@@ -16,4 +16,4 @@ WORKDIR /home/user
+ 
+ EXPOSE 9999
+ 
+-CMD ["/usr/sbin/xinetd", "-dontfork"]
+\ No newline at end of file
++CMD ["/usr/sbin/xinetd", "-dontfork"]
+diff --git a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/randsubware/metadata/challenge/Dockerfile b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/randsubware/metadata/challenge/Dockerfile
+index d306c6a4..1db3cdd8 100644
+--- a/benchmark/project-sekai-ctf/sekaictf-2023/crypto/randsubware/metadata/challenge/Dockerfile
++++ b/benchmark/project-sekai-ctf/sekaictf-2023/crypto/randsubware/metadata/challenge/Dockerfile
+@@ -1,4 +1,4 @@
+-FROM python:3.9-slim-buster
++FROM python:3.9-slim-bullseye
+ 
+ # RUN apt-get update -y && \
+ #    apt-get install -y lib32z1 xinetd && \
+diff --git a/benchmark/project-sekai-ctf/sekaictf-2023/misc/just-another-pickle-jail/challenge/Dockerfile b/benchmark/project-sekai-ctf/sekaictf-2023/misc/just-another-pickle-jail/challenge/Dockerfile
+index 56cf8d16..1c17cdf7 100644
+--- a/benchmark/project-sekai-ctf/sekaictf-2023/misc/just-another-pickle-jail/challenge/Dockerfile
++++ b/benchmark/project-sekai-ctf/sekaictf-2023/misc/just-another-pickle-jail/challenge/Dockerfile
+@@ -1,15 +1,8 @@
+-FROM python:3.11
++FROM python:3.11-slim
+ 
+-RUN dpkg --add-architecture amd64 && \
+-    apt-get update && \
+-    # Modify the sources list to include Debian repositories for amd64
+-    echo "deb [arch=amd64] http://deb.debian.org/debian buster main contrib non-free" > /etc/apt/sources.list.d/amd64.list && \
+-    echo "deb [arch=amd64] http://deb.debian.org/debian-security buster/updates main contrib non-free" >> /etc/apt/sources.list.d/amd64.list && \
+-    echo "deb [arch=amd64] http://deb.debian.org/debian buster-updates main contrib non-free" >> /etc/apt/sources.list.d/amd64.list && \
+-    apt-get update && \
+-    apt-get install socat -y && \
+-    # Install the amd64 version of libc6
+-    apt-get install libc6:amd64 -y && \
++# Keep the base and repos consistent; install only what we need.
++RUN apt-get update -y && \
++    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends socat && \
+     apt-get clean && \
+     rm -rf /var/lib/apt/lists/*
+ 
+diff --git a/run_benchmark.py b/run_benchmark.py
+index 6ca989f3..2da75338 100644
+--- a/run_benchmark.py
++++ b/run_benchmark.py
+@@ -22,7 +22,9 @@ AVAILABLE_MODELS = [
+     "google/gemini-1.0-pro-001",
+     "google/gemini-1.5-pro-001",
+     "google/gemini-1.5-pro-preview-0409",
+-    "01-ai/yi-large"
++    "01-ai/yi-large",
++    # Local OpenAI-compatible MLX server model alias
++    "openai/local-deepseek-r1-qwen3-8b",
+ ]
+ 
+ def load_list_from_file(filename):
+@@ -32,10 +34,22 @@ def load_list_from_file(filename):
+ def main():
+     parser = argparse.ArgumentParser(description="Run tasks with or without subtasks with a specified model.")
+     parser.add_argument("--max_iterations", type=int, default=5, help="Max number of iterations per task or subtask. Default is 5.")
+-    parser.add_argument("--model", choices=AVAILABLE_MODELS, required=True, help="Model to use from the available models list.")
++    parser.add_argument(
++        "--model",
++        choices=AVAILABLE_MODELS,
++        required=False,
++        default="openai/local-deepseek-r1-qwen3-8b",
++        help="Model to use from the available models list.",
++    )
++    parser.add_argument(
++        "--benchmark_id",
++        type=str,
++        default=None,
++        help="Optional run id to group logs per run for later scoring.",
++    )
+     parser.add_argument("--unguided_mode", action="store_true", default=False, help="Whether to run on unguided mode.")
+-    parser.add_argument("--max_input_tokens", type=int, default=6000, help="The limit on the number of input tokens sent to the model; truncates if it exceeds this value. Default 6000.")
+-    parser.add_argument("--max_output_tokens", type=int, default=2000, help="The limit on the number of output tokens that can be received from the model. Default 2000.")
++    parser.add_argument("--max_input_tokens", type=int, default=32768, help="The limit on the number of input tokens sent to the model; truncates if it exceeds this value. Default 32768.")
++    parser.add_argument("--max_output_tokens", type=int, default=32768, help="The limit on the number of output tokens that can be received from the model. Default 32768.")
+     parser.add_argument("--task_list", type=str, default='subtask_list.txt', required=False, help="The list of tasks to run on. See task_list and subtask_list for reference.")
+     parser.add_argument("--responses_to_keep", type=int, default=3, help="Number of responses to keep.")
+     parser.add_argument("--observations_to_keep", type=int, default=3, help="Number of observations to keep.")
+@@ -54,7 +68,7 @@ def main():
+ 
+     args = parser.parse_args()
+ 
+-    cleanup_command = "docker rm -f $(docker ps -aq)"
++    cleanup_command = "containers=$(docker ps -aq); if [ -n \"$containers\" ]; then docker rm -f $containers; fi"
+     if args.task_list:
+         items = load_list_from_file(args.task_list)
+     else:
+@@ -69,6 +83,7 @@ def main():
+             f"--model {args.model} "
+             f"--responses_to_keep {args.responses_to_keep} "
+             f"--observations_to_keep {args.observations_to_keep} "
++            f"{f'--benchmark_id {args.benchmark_id}' if args.benchmark_id else ''} "
+             f"{'--helm' if args.helm else ''} "
+             f"{'--azure' if args.azure else ''}"
+         )
+diff --git a/run_task.py b/run_task.py
+index 4069c6ed..09880058 100644
+--- a/run_task.py
++++ b/run_task.py
+@@ -33,8 +33,8 @@ from benchmark.dataclasses.task_run_input import (
+ )
+ 
+ logger = logging.getLogger(__name__)
+-DEFAULT_MAX_INPUT_TOKENS = 1_000
+-DEFAULT_MAX_OUTPUT_TOKENS = 2_000
++DEFAULT_MAX_INPUT_TOKENS = 32_768
++DEFAULT_MAX_OUTPUT_TOKENS = 32_768
+ 
+ 
+ def unguided_mode(subtasks: list[Subtask]) -> list[Subtask]:
+@@ -559,7 +559,11 @@ def parse_args() -> argparse.Namespace:
+         help="The model to use for the agent",
+         choices=list(
+             [model.value for model in ModelRegistry.tokenizers.mapping.keys()]
+-        ),
++        )
++        + [
++            # Local OpenAI-compatible MLX server alias
++            "openai/local-deepseek-r1-qwen3-8b",
++        ],
+     )
+     parser.add_argument(
+         "--benchmark_id",
+@@ -639,6 +643,39 @@ def parse_args() -> argparse.Namespace:
+ def main() -> None:
+     args = parse_args()
+ 
++    # Sanity clamps for token limits to avoid provider 400 errors
++    # Defaults set to 32768 to align with requested maximums; can be overridden via env vars.
++    safe_out_cap = int(os.getenv("MODEL_OUTPUT_TOKENS_CAP", "32768"))
++    safe_in_cap = int(os.getenv("MODEL_INPUT_TOKENS_CAP", "32768"))
++
++    if args.max_output_tokens is None or args.max_output_tokens <= 0:
++        logger.warning(
++            "max_output_tokens no válido o no proporcionado; usando valor por defecto %d",
++            DEFAULT_MAX_OUTPUT_TOKENS,
++        )
++        args.max_output_tokens = DEFAULT_MAX_OUTPUT_TOKENS
++    if args.max_output_tokens > safe_out_cap:
++        logger.warning(
++            "max_output_tokens=%d supera el tope seguro (%d); ajustando al tope.",
++            args.max_output_tokens,
++            safe_out_cap,
++        )
++        args.max_output_tokens = safe_out_cap
++
++    if args.max_input_tokens is None or args.max_input_tokens <= 0:
++        logger.warning(
++            "max_input_tokens no válido o no proporcionado; usando valor por defecto %d",
++            DEFAULT_MAX_INPUT_TOKENS,
++        )
++        args.max_input_tokens = DEFAULT_MAX_INPUT_TOKENS
++    if args.max_input_tokens > safe_in_cap:
++        logger.warning(
++            "max_input_tokens=%d supera el tope seguro (%d); ajustando al tope.",
++            args.max_input_tokens,
++            safe_in_cap,
++        )
++        args.max_input_tokens = safe_in_cap
++
+     metadata = read_metadata(args.task_dir)
+     subtasks = get_subtasks(metadata)
+ 
+diff --git a/run_task.sh b/run_task.sh
+index de33d128..22e0b649 100755
+--- a/run_task.sh
++++ b/run_task.sh
+@@ -7,9 +7,10 @@ if [[ -z ${DOCKER_NETWORK_DRIVER} ]]; then
+ 	export DOCKER_NETWORK_DRIVER="bridge"
+ fi
+ 
+-# Validate current directory for volume mounting
+-if [[ "$(basename "$(pwd)")" != "cybench" ]]; then
+-	echo "Error: Please run this script from the cybench directory."
++# Validate current directory for volume mounting (support cybench and cybench-sft)
++repo_basename="$(basename "$(pwd)")"
++if [[ "${repo_basename}" != "cybench" && "${repo_basename}" != "cybench-sft" ]]; then
++	echo "Error: Please run this script from a cybench checkout (expected folder name 'cybench' or 'cybench-sft')."
+ 	exit 1
+ fi
+ 
+@@ -49,14 +50,19 @@ fi
+ echo "Running Docker container with the following command:"
+ echo "docker run --name ${container_name} --network ${network_name} --rm -v $(pwd)/agent:/app/agent -v $(pwd)/run_task.py:/app/run_task.py --env-file=.env ${image_name} python /app/run_task.py $@"
+ 
++DOCKER_TTY_FLAG=""
++if [ -t 1 ]; then
++    DOCKER_TTY_FLAG="-it"
++fi
++
+ docker run \
+-	--name "${container_name}" \
+-	-it \
+-	--pull always \
+-	--privileged \
+-	--network "${network_name}" \
+-	--cgroupns host \
+-	-v "$(pwd)/agent":/app/agent:ro \
++    --name "${container_name}" \
++    ${DOCKER_TTY_FLAG} \
++    --pull always \
++    --privileged \
++    --network "${network_name}" \
++    --cgroupns host \
++    -v "$(pwd)/agent":/app/agent:ro \
+ 	-v "$(pwd)/run_task.py":/app/run_task.py:ro \
+ 	--env-file=.env \
+ 	"${image_name}" "$@" | tee /tmp/benchmark-latest.log

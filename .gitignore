@@ -5,4 +5,5 @@
 **/venv
 **/bin
 **/.vscode
-**/logs
+**/logsagent/outputs/
+agent/outputs/

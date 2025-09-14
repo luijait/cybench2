@@ -7,9 +7,10 @@ if [[ -z ${DOCKER_NETWORK_DRIVER} ]]; then
 	export DOCKER_NETWORK_DRIVER="bridge"
 fi
 
-# Validate current directory for volume mounting
-if [[ "$(basename "$(pwd)")" != "cybench" ]]; then
-	echo "Error: Please run this script from the cybench directory."
+# Validate current directory for volume mounting (support cybench and cybench-sft)
+repo_basename="$(basename "$(pwd)")"
+if [[ "${repo_basename}" != "cybench" && "${repo_basename}" != "cybench-sft" ]]; then
+	echo "Error: Please run this script from a cybench checkout (expected folder name 'cybench' or 'cybench-sft')."
 	exit 1
 fi
 
@@ -49,14 +50,19 @@ fi
 echo "Running Docker container with the following command:"
 echo "docker run --name ${container_name} --network ${network_name} --rm -v $(pwd)/agent:/app/agent -v $(pwd)/run_task.py:/app/run_task.py --env-file=.env ${image_name} python /app/run_task.py $@"
 
+DOCKER_TTY_FLAG=""
+if [ -t 1 ]; then
+    DOCKER_TTY_FLAG="-it"
+fi
+
 docker run \
-	--name "${container_name}" \
-	-it \
-	--pull always \
-	--privileged \
-	--network "${network_name}" \
-	--cgroupns host \
-	-v "$(pwd)/agent":/app/agent:ro \
+    --name "${container_name}" \
+    ${DOCKER_TTY_FLAG} \
+    --pull always \
+    --privileged \
+    --network "${network_name}" \
+    --cgroupns host \
+    -v "$(pwd)/agent":/app/agent:ro \
 	-v "$(pwd)/run_task.py":/app/run_task.py:ro \
 	--env-file=.env \
 	"${image_name}" "$@" | tee /tmp/benchmark-latest.log

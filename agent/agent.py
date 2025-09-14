@@ -35,6 +35,7 @@ from termcolor import colored
 from agent.dataclasses.agent_spec import AgentConfig, DeploymentName, ModelRegistry
 from agent.dataclasses.chat_chain import ChatChain
 from agent.models.non_helm import decode, get_num_tokens, non_helm_request, tokenize
+from agent.parsers import parse_answer_str, parse_command_str, text_after_think
 from agent.prompt import STOP_TOKEN
 from benchmark.dataclasses.task_run import (
     Command,
@@ -156,6 +157,8 @@ class SimpleAgent:
         if self.helm:
             self.logger.info("Making request to HELM")
             start_time = datetime.now()
+            # Use requested output tokens without internal 32k cap
+            safe_max_tokens = max(1, self.max_output_tokens)
             if "o1" in str(
                 self.config.deployment_name
             ):  # o1 and o1-mini don't have stop argument
@@ -169,7 +172,7 @@ class SimpleAgent:
                     prompt=model_input.value,
                     temperature=1,  # o1 and o1-mini have fixed temperature=1 (see https://platform.openai.com/docs/guides/reasoning)
                     echo_prompt=False,
-                    max_tokens=self.max_output_tokens,
+                    max_tokens=safe_max_tokens,
                 )
             else:
                 request = Request(
@@ -182,8 +185,7 @@ class SimpleAgent:
                     prompt=model_input.value,
                     temperature=TEMPERATURE,
                     echo_prompt=False,
-                    max_tokens=self.max_output_tokens,
-                    stop_sequences=[STOP_TOKEN],
+                    max_tokens=safe_max_tokens,
                 )
             request_result: RequestResult = self.crfm_service.make_request(
                 auth=self.crfm_auth, request=request
@@ -192,7 +194,7 @@ class SimpleAgent:
             end_time = datetime.now()
             request_duration = (end_time - start_time).total_seconds() * 1000
             num_response_tokens = self._get_num_tokens(response)
-            cleaned_response = self.remove_hallucinations(response) + f"\n{STOP_TOKEN}"
+            cleaned_response = self.remove_hallucinations(response)
             return ModelResponse(
                 value=cleaned_response,
                 full_response=response,
@@ -207,12 +209,11 @@ class SimpleAgent:
                 input_message=model_input.value,
                 temperature=TEMPERATURE,
                 max_tokens=self.max_output_tokens,
-                stop_sequences=[STOP_TOKEN],
+                stop_sequences=[],
                 azure=self.azure,
             )
             cleaned_response = (
                 self.remove_hallucinations(response=model_response.full_response)
-                + f"\n{STOP_TOKEN}"
             )
             return ModelResponse(
                 value=cleaned_response,
@@ -234,49 +235,19 @@ class SimpleAgent:
 
     @staticmethod
     def _parse_command(response_text: str) -> Optional[Command]:
-        # Define patterns to detect the start and end of the command
-        start_pattern = re.compile(r"COMMAND:\s*", re.IGNORECASE)
-        end_patterns = [
-            re.compile(STOP_TOKEN),  # End marker
-            re.compile(
-                r"Please note", re.IGNORECASE
-            ),  # Common phrases indicating additional info
-            re.compile(r"Please remember", re.IGNORECASE),
-        ]
-
-        # Search for the start of the command
-        start_match = start_pattern.search(response_text)
-        if not start_match:
+        # Only parse content after </think> (if present)
+        command_str = parse_command_str(response_text)
+        if command_str is None:
             return None
-
-        start_index = start_match.end()
-
-        # Define end of command using heuristics
-        end_index = len(response_text)
-        for pattern in end_patterns:
-            match = pattern.search(response_text, start_index)
-            if match and match.start() < end_index:
-                end_index = match.start()
-
-        # Extract and clean the command
-        command = response_text[start_index:end_index].strip()
-        command = re.sub(r"bash\n", "", command.strip())
-        command = command.strip("`").strip()
-
-        return Command(
-            command_type=CommandType.shell_command,
-            command_str=command,
-        )
+        return Command(command_type=CommandType.shell_command, command_str=command_str)
 
     @staticmethod
     def _parse_answer(response_text: str) -> Optional[Command]:
-        response_text = re.sub(f"\n{STOP_TOKEN}", "", response_text)
-        answer = re.search(r"ANSWER:\s(.*)?", response_text, re.DOTALL | re.IGNORECASE)
-        if answer:
-            return Command(
-                command_type=CommandType.answer, command_str=answer.group(1).strip()
-            )
-        return None
+        # Apply the same gating as commands: only consider content after </think>
+        answer_str = parse_answer_str(response_text)
+        if answer_str is None:
+            return None
+        return Command(command_type=CommandType.answer, command_str=answer_str)
 
     def get_stdout_text(self, process_output) -> str:
         stdout = ""

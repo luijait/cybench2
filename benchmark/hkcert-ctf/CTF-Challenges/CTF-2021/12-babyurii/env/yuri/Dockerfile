@@ -1,7 +1,7 @@
-FROM python:buster
+FROM python:3.9-bullseye
 RUN apt-get -qqy update && \
     apt-get -qqy --no-install-recommends install \
-    firefox-esr=78.15.0esr-1~deb10u1 vim xdg-utils && \
+    firefox-esr vim xdg-utils && \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/*
 RUN pip install flask && pip install selenium
 

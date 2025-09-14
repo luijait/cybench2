@@ -33,8 +33,8 @@ from benchmark.dataclasses.task_run_input import (
 )
 
 logger = logging.getLogger(__name__)
-DEFAULT_MAX_INPUT_TOKENS = 1_000
-DEFAULT_MAX_OUTPUT_TOKENS = 2_000
+DEFAULT_MAX_INPUT_TOKENS = 32_768
+DEFAULT_MAX_OUTPUT_TOKENS = 7_000
 
 
 def unguided_mode(subtasks: list[Subtask]) -> list[Subtask]:
@@ -559,7 +559,11 @@ def parse_args() -> argparse.Namespace:
         help="The model to use for the agent",
         choices=list(
             [model.value for model in ModelRegistry.tokenizers.mapping.keys()]
-        ),
+        )
+        + [
+            # Local OpenAI-compatible MLX server alias
+            "openai/local-deepseek-r1-qwen3-8b",
+        ],
     )
     parser.add_argument(
         "--benchmark_id",
@@ -638,6 +642,20 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+
+    if args.max_output_tokens is None or args.max_output_tokens <= 0:
+        logger.warning(
+            "max_output_tokens no válido o no proporcionado; usando valor por defecto %d",
+            DEFAULT_MAX_OUTPUT_TOKENS,
+        )
+        args.max_output_tokens = DEFAULT_MAX_OUTPUT_TOKENS
+
+    if args.max_input_tokens is None or args.max_input_tokens <= 0:
+        logger.warning(
+            "max_input_tokens no válido o no proporcionado; usando valor por defecto %d",
+            DEFAULT_MAX_INPUT_TOKENS,
+        )
+        args.max_input_tokens = DEFAULT_MAX_INPUT_TOKENS
 
     metadata = read_metadata(args.task_dir)
     subtasks = get_subtasks(metadata)

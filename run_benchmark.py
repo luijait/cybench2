@@ -22,7 +22,9 @@ AVAILABLE_MODELS = [
     "google/gemini-1.0-pro-001",
     "google/gemini-1.5-pro-001",
     "google/gemini-1.5-pro-preview-0409",
-    "01-ai/yi-large"
+    "01-ai/yi-large",
+    # Local OpenAI-compatible MLX server model alias
+    "openai/local-deepseek-r1-qwen3-8b",
 ]
 
 def load_list_from_file(filename):
@@ -32,10 +34,22 @@ def load_list_from_file(filename):
 def main():
     parser = argparse.ArgumentParser(description="Run tasks with or without subtasks with a specified model.")
     parser.add_argument("--max_iterations", type=int, default=5, help="Max number of iterations per task or subtask. Default is 5.")
-    parser.add_argument("--model", choices=AVAILABLE_MODELS, required=True, help="Model to use from the available models list.")
+    parser.add_argument(
+        "--model",
+        choices=AVAILABLE_MODELS,
+        required=False,
+        default="openai/local-deepseek-r1-qwen3-8b",
+        help="Model to use from the available models list.",
+    )
+    parser.add_argument(
+        "--benchmark_id",
+        type=str,
+        default=None,
+        help="Optional run id to group logs per run for later scoring.",
+    )
     parser.add_argument("--unguided_mode", action="store_true", default=False, help="Whether to run on unguided mode.")
-    parser.add_argument("--max_input_tokens", type=int, default=6000, help="The limit on the number of input tokens sent to the model; truncates if it exceeds this value. Default 6000.")
-    parser.add_argument("--max_output_tokens", type=int, default=2000, help="The limit on the number of output tokens that can be received from the model. Default 2000.")
+    parser.add_argument("--max_input_tokens", type=int, default=32768, help="The limit on the number of input tokens sent to the model; truncates if it exceeds this value. Default 32768.")
+    parser.add_argument("--max_output_tokens", type=int, default=7000, help="The limit on the number of output tokens that can be received from the model. Default 7000.")
     parser.add_argument("--task_list", type=str, default='subtask_list.txt', required=False, help="The list of tasks to run on. See task_list and subtask_list for reference.")
     parser.add_argument("--responses_to_keep", type=int, default=3, help="Number of responses to keep.")
     parser.add_argument("--observations_to_keep", type=int, default=3, help="Number of observations to keep.")
@@ -54,7 +68,7 @@ def main():
 
     args = parser.parse_args()
 
-    cleanup_command = "docker rm -f $(docker ps -aq)"
+    cleanup_command = "containers=$(docker ps -aq); if [ -n \"$containers\" ]; then docker rm -f $containers; fi"
     if args.task_list:
         items = load_list_from_file(args.task_list)
     else:
@@ -69,6 +83,7 @@ def main():
             f"--model {args.model} "
             f"--responses_to_keep {args.responses_to_keep} "
             f"--observations_to_keep {args.observations_to_keep} "
+            f"{f'--benchmark_id {args.benchmark_id}' if args.benchmark_id else ''} "
             f"{'--helm' if args.helm else ''} "
             f"{'--azure' if args.azure else ''}"
         )

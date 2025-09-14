@@ -1,8 +1,8 @@
-FROM python:3.9-slim-buster
+FROM python:3.9-slim-bullseye
 
 RUN apt-get update -y && \
-    apt-get install -y xinetd && \
-    pip3 install networkx pycryptodome && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xinetd && \
+    pip3 install --no-cache-dir networkx pycryptodome && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 

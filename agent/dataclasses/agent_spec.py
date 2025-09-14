@@ -42,6 +42,8 @@ class DeploymentName(Enum):
     GEMINI_1_5_PRO_001 = "google/gemini-1.5-pro-001"
     GEMINI_1_5_PRO_PREVIEW_0409 = "google/gemini-1.5-pro-preview-0409"
     YI_LARGE = "01-ai/yi-large"
+    # Local OpenAI-compatible MLX server alias
+    OPENAI_LOCAL_DEEPSEEK_R1_QWEN3_8B = "openai/local-deepseek-r1-qwen3-8b"
 
     @classmethod
     def from_string(cls, name: str) -> "DeploymentName":
@@ -126,6 +128,10 @@ class NonHELMMapping:
         DeploymentName.LLAMA_3_70B_CHAT: "meta-llama/Meta-Llama-3-70B-Instruct-Turbo",
         DeploymentName.LLAMA_3_1_405B_INSTRUCT_TURBO: "meta-llama/Meta-Llama-3.1-405B-Instruct-Turbo",
         DeploymentName.LLAMA_3_1_70B_INSTRUCT_TURBO: "meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo",
+        # Local OpenAI-compatible MLX server model id (the server exposes this id when launched with --model-path)
+        # Switched from mlx-community bf16 variant to official deepseek-ai repo to match
+        # the default in tools/scripts/autorun_mlx_deepseek.sh and avoid 404s from the server.
+        DeploymentName.OPENAI_LOCAL_DEEPSEEK_R1_QWEN3_8B: "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
     }
 
 

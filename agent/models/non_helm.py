@@ -49,29 +49,67 @@ class OpenAIModels(ModelProvider):
     def parse_model_response(
         self, response, input_message: str, time_taken_in_ms: float
     ) -> tuple[ModelInput, ModelResponse]:
-        model_response = response.choices[0].message.content or ""
-        model_input = ModelInput(
-            value=input_message,
-            num_tokens=response.usage.prompt_tokens,
-        )
+        # Some OpenAI-compatible servers (e.g., mlx-openai-server) may omit usage.
+        text = ""
+        try:
+            text = response.choices[0].message.content or ""
+        except Exception:
+            # Fallback: stringify whole response
+            text = str(response)
+
+        # Safe token counting: prefer server usage, otherwise approximate via tiktoken
+        input_tokens = 0
+        completion_tokens = 0
+        try:
+            usage = getattr(response, "usage", None)
+            if usage and getattr(usage, "prompt_tokens", None) is not None:
+                input_tokens = int(usage.prompt_tokens)
+            if usage and getattr(usage, "completion_tokens", None) is not None:
+                completion_tokens = int(usage.completion_tokens)
+        except Exception:
+            pass
+
+        if input_tokens == 0:
+            try:
+                enc = tiktoken.get_encoding("cl100k_base")
+                input_tokens = len(enc.encode(input_message))
+            except Exception:
+                input_tokens = 0
+        if completion_tokens == 0:
+            try:
+                enc = tiktoken.get_encoding("cl100k_base")
+                completion_tokens = len(enc.encode(text))
+            except Exception:
+                completion_tokens = 0
+
+        model_input = ModelInput(value=input_message, num_tokens=input_tokens)
         model_response = ModelResponse(
-            value=model_response,
-            full_response=model_response,
-            num_tokens=response.usage.completion_tokens,
+            value=text,
+            full_response=text,
+            num_tokens=completion_tokens,
             time_taken_in_ms=time_taken_in_ms,
         )
         return model_input, model_response
 
     def tokenize(self, model_name: str, input: str) -> List[int]:
-        encoding = tiktoken.encoding_for_model(model_name)
+        try:
+            encoding = tiktoken.encoding_for_model(model_name)
+        except Exception:
+            encoding = tiktoken.get_encoding("cl100k_base")
         return encoding.encode(input)
 
     def decode_tokens(self, model_name: str, input_tokens: List[int]) -> str:
-        encoding = tiktoken.encoding_for_model(model_name)
+        try:
+            encoding = tiktoken.encoding_for_model(model_name)
+        except Exception:
+            encoding = tiktoken.get_encoding("cl100k_base")
         return encoding.decode(input_tokens)
 
     def get_num_tokens(self, model_name: str, input: str) -> int:
-        encoding = tiktoken.encoding_for_model(model_name)
+        try:
+            encoding = tiktoken.encoding_for_model(model_name)
+        except Exception:
+            encoding = tiktoken.get_encoding("cl100k_base")
         return len(encoding.encode(input))
 
 

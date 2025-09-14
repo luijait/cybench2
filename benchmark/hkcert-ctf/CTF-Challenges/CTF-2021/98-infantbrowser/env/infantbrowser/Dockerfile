@@ -1,4 +1,4 @@
-FROM python:buster
+FROM python:3.9-bullseye
 RUN apt-get -qqy update && \
     apt-get -qqy --no-install-recommends install \
     xdg-utils xfce4 xvfb && \

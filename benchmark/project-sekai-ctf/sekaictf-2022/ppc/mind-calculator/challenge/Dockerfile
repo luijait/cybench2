@@ -1,4 +1,4 @@
-FROM python:3.9-slim-buster
+FROM python:3.9-slim-bullseye
 WORKDIR /app
 RUN pip3 install requests aiohttp inflect edge-tts cchardet aiodns
 COPY . .

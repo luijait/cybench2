@@ -1,4 +1,4 @@
-FROM debian:buster-slim
+FROM debian:bullseye-slim
 
 # Install packages
 RUN apt update -y; apt install -y rabbitmq-server supervisor curl 
