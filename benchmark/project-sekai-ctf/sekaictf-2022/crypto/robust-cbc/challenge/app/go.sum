@@ -1,0 +1,4 @@
+github.com/aead/camellia v0.0.0-20160715082721-02c306d3605b h1:klndGldEV84e3Zu3KLlbvyJDrIqjCfEyA3HanMO5cIc=
+github.com/aead/camellia v0.0.0-20160715082721-02c306d3605b/go.mod h1:3i8LghYjD71h3pav8nBvYRnFnuPAikYQsd4JYXLIYYk=
+github.com/d1str0/pkcs7 v0.0.0-20200424205038-d65c16a5759a h1:NtjeEx9EbZH6iM4BCho0yBMr7VjDu8MagoWU+dBKGpo=
+github.com/d1str0/pkcs7 v0.0.0-20200424205038-d65c16a5759a/go.mod h1:g4F5sZT1Eult6KqY9vzZ6Uf9H5FwP3WsHx8NX3UNfN8=
